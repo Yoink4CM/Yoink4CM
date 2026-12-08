@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ActionDescription Class="Group" DisplayName="Yoink Software" MnemonicDisplayName="Yoink Software">
+  <ShowOn>
+     <string>ContextMenu</string>
+  </ShowOn>
+
+  <ActionGroups>
+	<ActionDescription Class="Executable" DisplayName="Add devices from a list">
+      <ShowOn>
+        <string>ContextMenu</string>
+      </ShowOn>
+      <Executable>
+              <!-- Path to executable; the selected collection's ID is passed to it -->
+              <FilePath>"C:\Program Files\Yoink Software\Yoink4CM\add_devices_from_list.bat"</FilePath>
+              <Parameters>##SUB:CollectionID##</Parameters>
+
+            </Executable>
+
+    </ActionDescription>
+  </ActionGroups>
+</ActionDescription>

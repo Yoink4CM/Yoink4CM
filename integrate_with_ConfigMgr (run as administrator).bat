@@ -9,30 +9,25 @@ REM Define destination paths
 set "DEST_DIR_YOINK_SOFTWARE=C:\Program Files\Yoink Software"
 set "DEST_DIR_YOINK_CM=C:\Program Files\Yoink Software\Yoink4CM"
 
-# Define the two possible root installation paths
-$Path1 = "C:\Program Files (x86)\Microsoft Endpoint Manager\AdminConsole"
-$Path2 = "C:\Program Files (x86)\Microsoft Configuration Manager\AdminConsole"
+REM Define the two possible console installation paths
+set "CM_PATH1=C:\Program Files (x86)\Microsoft Endpoint Manager\AdminConsole"
+set "CM_PATH2=C:\Program Files (x86)\Microsoft Configuration Manager\AdminConsole"
 
-# Check which path exists and set the base variable
-if (Test-Path $Path1) {
-    $BaseDir = $Path1
-}
-elseif (Test-Path $Path2) {
-    $BaseDir = $Path2
-}
-else {
-    Write-Error "Microsoft Configuration Manager console not found in expected locations."
-    pause
-    exit
-}
+REM Check which path exists (Endpoint Manager path wins if both exist)
+set "BASE_DIR="
+if exist "%CM_PATH2%\" set "BASE_DIR=%CM_PATH2%"
+if exist "%CM_PATH1%\" set "BASE_DIR=%CM_PATH1%"
+if not defined BASE_DIR goto CONSOLE_NOT_FOUND
 
-# Define your destination variables using the discovered base directory
-$DEST_DIR_XML_1 = Join-Path $BaseDir "XmlStorage\Extensions\Actions\3ad39fd0-efd6-11d0-bdcf-00a0c909fdd7"
-$DEST_DIR_XML_2 = Join-Path $BaseDir "XmlStorage\Extensions\Actions\d2e2cba7-98f5-4d3b-bc2f-b670f0621207"
+REM Define destination variables using the discovered base directory
+set "DEST_DIR_XML_1=%BASE_DIR%\XmlStorage\Extensions\Actions\3ad39fd0-efd6-11d0-bdcf-00a0c909fdd7"
+set "DEST_DIR_XML_2=%BASE_DIR%\XmlStorage\Extensions\Actions\d2e2cba7-98f5-4d3b-bc2f-b670f0621207"
+REM Right-click menu on device collections
+set "DEST_DIR_XML_3=%BASE_DIR%\XmlStorage\Extensions\Actions\a92615d6-9df3-49ba-a8c9-6ecb0e8b956b"
 
-# Optional: Verify the paths were set correctly
-Write-Host "Target 1: $DEST_DIR_XML_1"
-Write-Host "Target 2: $DEST_DIR_XML_2"
+echo Target 1: "%DEST_DIR_XML_1%"
+echo Target 2: "%DEST_DIR_XML_2%"
+echo Target 3: "%DEST_DIR_XML_3%"
 echo.
 echo --- Starting Yoink Software File Copy Operations ---
 echo.
@@ -67,6 +62,24 @@ set "CONFIG_PS1_PATH=%DEST_DIR_YOINK_SOFTWARE%\config.ps1"
 cls
 
 REM Ask for Site Code and append to config.ps1
+REM select_site_code.ps1 lists the site codes this machine already knows about (console connections,
+REM site server, client), lets the user pick one or type another, and saves the choice to a temp file.
+REM If it can't run, fall back to typing the code.
+set "SITE_CODE="
+if not exist "%SOURCE_DIR%select_site_code.ps1" goto GET_SITE_CODE
+set "SITE_CODE_FILE=%TEMP%\yoink_site_code.txt"
+del "%SITE_CODE_FILE%" 2>nul
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SOURCE_DIR%select_site_code.ps1" -ConsolePath "%BASE_DIR%" -OutFile "%SITE_CODE_FILE%"
+if %ERRORLEVEL% NEQ 0 goto SITE_CODE_FALLBACK
+if exist "%SITE_CODE_FILE%" set /p SITE_CODE=<"%SITE_CODE_FILE%"
+del "%SITE_CODE_FILE%" 2>nul
+if defined SITE_CODE goto SITE_CODE_CHOSEN
+
+:SITE_CODE_FALLBACK
+echo.
+echo The site code list could not be used. Please type the site code instead.
+echo.
+
 :GET_SITE_CODE
 set "SITE_CODE="
 set /p "SITE_CODE=Enter the 3-character Site Code (e.g., ABC): "
@@ -89,6 +102,7 @@ if "%SITE_CODE:~3,1%"=="" (
     goto GET_SITE_CODE
 )
 
+:SITE_CODE_CHOSEN
 REM Append a colon to the site code
 set "SITE_CODE=%SITE_CODE%:"
 echo Final Site Code with colon: %SITE_CODE%
@@ -168,6 +182,15 @@ echo.
 cls
 
 REM --- Ask for Distribution Point Group Name and append to config.ps1 ---
+REM select_dp_group.ps1 lists the groups from Configuration Manager, lets the user pick one by number,
+REM and writes the choice to config.ps1. If it can't run, fall back to typing the name.
+if not exist "%SOURCE_DIR%select_dp_group.ps1" goto GET_DP_GROUP_NAME
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%SOURCE_DIR%select_dp_group.ps1" -SiteCode "%SITE_CODE%" -ConsolePath "%BASE_DIR%" -ConfigPath "%CONFIG_PS1_PATH%"
+if %ERRORLEVEL% EQU 0 goto DP_GROUP_DONE
+echo.
+echo The Distribution Point Group list could not be used. Please type the name instead.
+echo.
+
 :GET_DP_GROUP_NAME
 set "DP_GROUP_NAME="
 set /p "DP_GROUP_NAME=Enter the Distribution Point Group Name new packages and applications should be distributed to (e.g., Paris Office): "
@@ -181,13 +204,18 @@ echo.
 
 REM Append the $DPGroupName variable to config.ps1
 echo Appending Distribution Point Group Name to "%CONFIG_PS1_PATH%"...
+REM Clear the error level left by the picker so the check below only reflects the append
+ver > nul
 echo $DistributionPointGroup = "%DP_GROUP_NAME%" >> "%CONFIG_PS1_PATH%"
 if %ERRORLEVEL% NEQ 0 (
     echo ERROR: Failed to append Distribution Point Group Name to config.ps1.
 ) else (
     echo Distribution Point Group Name appended successfully to config.ps1.
 )
+
+:DP_GROUP_DONE
 echo.
+pause
 
 cls
 
@@ -220,31 +248,36 @@ if %ERRORLEVEL% NEQ 0 (
     echo Create Device Collections setting appended successfully to config.ps1.
 )
 echo.
+
+cls
+
+REM --- Ask how old Yoink4CM applications and packages must be before the cleanup offers to remove them ---
+:GET_CLEANUP_DAYS
+set "CLEANUP_DAYS="
+set /p "CLEANUP_DAYS=How many days old should applications and packages be before the cleanup offers to remove them? (press Enter for 120): "
+if not defined CLEANUP_DAYS set "CLEANUP_DAYS=120"
+echo %CLEANUP_DAYS%| findstr /r /x "[1-9][0-9]*" >nul
+if errorlevel 1 (
+    echo ERROR: Please enter a whole number of days, for example 120.
+    goto GET_CLEANUP_DAYS
+)
+echo Cleanup age entered: %CLEANUP_DAYS% days
+echo.
+
+echo Appending cleanup age to "%CONFIG_PS1_PATH%"...
+echo $CleanupAgeDays = %CLEANUP_DAYS% >> "%CONFIG_PS1_PATH%"
+if %ERRORLEVEL% NEQ 0 (
+    echo ERROR: Failed to append cleanup age to config.ps1.
+) else (
+    echo Cleanup age appended successfully to config.ps1.
+)
+echo.
 REM --------------------------------------------------------------------------
 
-REM 2. Copy "Yoink Software.xml" to "C:\Program Files (x86)\Microsoft Configuration Manager\AdminConsole\XmlStorage\Extensions\Actions\3ad39fd0-efd6-11d0-bdcf-00a0c909fdd7\Yoink Software.xml"
-echo Creating destination directory if it doesn't exist: "%DEST_DIR_XML_1%"
-md "%DEST_DIR_XML_1%" 2>nul
-echo Copying "Yoink Software.xml" to first destination...
-copy "%SOURCE_DIR%Yoink Software.xml" "%DEST_DIR_XML_1%\" /Y
-if %ERRORLEVEL% NEQ 0 (
-    echo ERROR: Failed to copy Yoink Software.xml to "%DEST_DIR_XML_1%\".
-) else (
-    echo Yoink Software.xml copied successfully to first location.
-)
-echo.
-
-REM 3. Copy "Yoink Software.xml" again to "C:\Program Files (x86)\Microsoft Configuration Manager\AdminConsole\XmlStorage\Extensions\Actions\d2e2cba7-98f5-4d3b-bc2f-b670f0621207\Yoink Software.xml"
-echo Creating destination directory if it doesn't exist: "%DEST_DIR_XML_2%"
-md "%DEST_DIR_XML_2%" 2>nul
-echo Copying "Yoink Software.xml" to second destination...
-copy "%SOURCE_DIR%Yoink Software.xml" "%DEST_DIR_XML_2%\" /Y
-if %ERRORLEVEL% NEQ 0 (
-    echo ERROR: Failed to copy Yoink Software.xml to the second location.
-) else (
-    echo Yoink Software.xml copied successfully to "%DEST_DIR_XML_2%\".
-)
-echo.
+REM 2. Copy the right-click menus into the console. The cleanup age is written into the menu text.
+call :COPY_MENU "%SOURCE_DIR%Yoink Software.xml" "%DEST_DIR_XML_1%"
+call :COPY_MENU "%SOURCE_DIR%Yoink Software.xml" "%DEST_DIR_XML_2%"
+call :COPY_MENU "%SOURCE_DIR%Yoink Collections.xml" "%DEST_DIR_XML_3%"
 echo -------------------------------------
 echo --- All copy operations complete. ---
 echo -------------------------------------
@@ -269,8 +302,38 @@ rundll32 url.dll,FileProtocolHandler https://github.com/yoink4cm/yoink4cm
 
 echo.
 echo Please relaunch Microsoft Configuration Manager Console to finish integration.
-echo Yoink Software integration can be found in the context menus under Application Management --> Applications, and Application Management --> Packages.
+echo Yoink Software integration can be found in the context menus under Application Management --^> Applications, and Application Management --^> Packages.
+echo Right-click a device collection for Yoink Software --^> Add devices from a list.
 echo.
 echo Questions?  https://github.com/yoink4cm/yoink4cm
 
 pause
+exit /b 0
+
+REM Copies a menu file (%1) into a console menu folder (%2), writing the cleanup age into the menu text.
+REM Falls back to a plain copy if PowerShell can't do it.
+:COPY_MENU
+echo Copying "%~nx1" to "%~2"...
+md "%~2" 2>nul
+set "MENU_SRC=%~1"
+set "MENU_DEST=%~2\%~nx1"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$t = [IO.File]::ReadAllText($env:MENU_SRC); $t = $t.Replace('> 120 days ago', '> ' + $env:CLEANUP_DAYS + ' days ago'); [IO.File]::WriteAllText($env:MENU_DEST, $t)"
+if %ERRORLEVEL% EQU 0 (
+    echo Copied successfully.
+    echo.
+    exit /b 0
+)
+copy "%~1" "%~2\" /Y
+if %ERRORLEVEL% NEQ 0 (
+    echo ERROR: Failed to copy "%~nx1" to "%~2".
+) else (
+    echo Copied successfully.
+)
+echo.
+exit /b 0
+
+:CONSOLE_NOT_FOUND
+echo ERROR: Microsoft Configuration Manager console not found in expected locations.
+echo Install the Configuration Manager console on this machine and run this file again.
+pause
+exit /b 1

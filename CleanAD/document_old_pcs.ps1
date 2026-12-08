@@ -1,49 +1,32 @@
+# Lists the computers in $SearchOU that no one has logged into for $DaysInactive days.
+# Nothing is moved; filter_old_pcs.ps1 does that. Settings are in config.ps1.
 
-#########################################################################################################################################
+. (Join-Path $PSScriptRoot 'config.ps1')
+. (Join-Path $PSScriptRoot 'cleanad_common.ps1')
 
-# Variables
+Initialize-CleanAD
 
-. .\config.ps1
+Write-Host "Looking for computers in $SearchOU with no logon in the last $DaysInactive days..." -ForegroundColor Yellow
+try {
+	$Inactive = @(Get-InactiveComputers)
+} catch {
+	Stop-WithError "Could not search Active Directory. ($($_.Exception.Message))"
+}
 
+if ($Inactive.Count -eq 0) {
+	Write-Host "No inactive computers found." -ForegroundColor Green
+	Read-Host "`nPress Enter to close"
+	exit 0
+}
 
+try {
+	$ReportPath = New-ReportPath -Prefix 'Inactive_Computers'
+	$Inactive | Export-Csv -Path $ReportPath -NoTypeInformation -ErrorAction Stop
+} catch {
+	Stop-WithError "Could not write the report. ($($_.Exception.Message))"
+}
 
-# Likely don't need to touch these variables
-
-$ErrorActionPreference = "Continue"  # Tell script to continue even if errors occur (eg. permission denied to move a PC)
-$time = (Get-Date).Adddays(-($DaysInactive))  #Calculate todays date - number of days inactive
-
-#########################################################################################################################################
-
-
-
-
-
-
-#########################################################################################################################################
-  
-# STEP 1 - log all PC names to Excel files
-
-
-Get-ADComputer -Filter {LastLogonTimeStamp -lt $time} -SearchBase $SearchOU -Properties LastLogonTimeStamp | select-object Name,@{Name="Stamp"; Expression={[DateTime]::FromFileTime($_.lastLogonTimestamp)}} | export-csv ".\Documented Systems\Disabled_Systems.csv" -notypeinformation
-
-
-#########################################################################################################################################
-
-
-
-
-
-
-
-
-
-
-#########################################################################################################################################
-
-# STEP 2 - move all identified PC's to Disabled OU
-
-# Get-ADComputer -Filter {LastLogonTimeStamp -lt $time} -SearchBase $SearchOU -Properties LastLogonTimeStamp | Move-ADObject -TargetPath  $FilteredOU  -ErrorAction SilentlyContinue
-
-#########################################################################################################################################
-
-
+$Inactive | Format-Table Name, LastLogon, Created -AutoSize | Out-Host
+Write-Host "Found $($Inactive.Count) inactive computer(s). Nothing was moved." -ForegroundColor Green
+Write-Host "Report: $ReportPath"
+Read-Host "`nPress Enter to close"

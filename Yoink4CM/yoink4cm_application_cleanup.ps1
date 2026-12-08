@@ -1,26 +1,75 @@
+$CMPSSuppressFastNotUsedCheck = $true
+
+# Show the error and wait for Enter, so the window doesn't close before it can be read
+function Stop-WithError {
+	param([string]$Message)
+
+	Write-Host "`nERROR: $Message" -ForegroundColor Red
+	Read-Host "`nPress Enter to close"
+	exit 2   # 2 = error already shown; the .bat only pauses for unexpected failures (1)
+}
+
+# Task sequence lookup/removal used by the force (f) option
+if (-not (Test-Path -LiteralPath "$PSScriptRoot\yoink4cm_ts_helpers.ps1")) {
+    Stop-WithError "yoink4cm_ts_helpers.ps1 is missing from $PSScriptRoot. Copy the full Yoink4CM folder again."
+}
+. "$PSScriptRoot\yoink4cm_ts_helpers.ps1"
+
 . ..\config.ps1
+
+if (-not $Sitecode) {
+	Stop-WithError "No site code found in ..\config.ps1. Run 'integrate_with_ConfigMgr (run as administrator).bat' again."
+}
 
 
 $SearchString = "Automated by Yoink4CM"
 
-#Define the date used to filter applications (today - 120 days).
-$CutoffDate = (Get-Date).AddDays(-120)
+#Define the date used to filter applications (today - $CleanupAgeDays from config.ps1, 120 if not set).
+$CleanupAgeDays = $CleanupAgeDays -as [int]
+if (-not $CleanupAgeDays -or $CleanupAgeDays -lt 1) { $CleanupAgeDays = 120 }
+$CutoffDate = (Get-Date).AddDays(-$CleanupAgeDays)
 
 
+# Locate the Config Mgr console (supports both the Configuration Manager and Endpoint Manager install folders)
+$ConsoleBin = $null
+if ($env:SMS_ADMIN_UI_PATH) {
+	$ConsoleBin = Split-Path -Path $env:SMS_ADMIN_UI_PATH -Parent		# SMS_ADMIN_UI_PATH points at ...\AdminConsole\bin\i386
+}
+if (-not $ConsoleBin -or -not (Test-Path -LiteralPath (Join-Path $ConsoleBin 'ConfigurationManager.psd1'))) {
+	$ConsoleBin = $null
+	foreach ($Candidate in 'C:\Program Files (x86)\Microsoft Endpoint Manager\AdminConsole\bin', 'C:\Program Files (x86)\Microsoft Configuration Manager\AdminConsole\bin') {
+		if (Test-Path -LiteralPath (Join-Path $Candidate 'ConfigurationManager.psd1')) {
+			$ConsoleBin = $Candidate
+			break
+		}
+	}
+}
+if (-not $ConsoleBin) {
+	Stop-WithError "Microsoft Configuration Manager console not found on this machine."
+}
 
 
 try {
 	$RestoreLocation = get-location
-	Set-Location "C:\Program Files (x86)\Microsoft Configuration Manager\AdminConsole\bin"
-	Import-Module .\ConfigurationManager.psd1
+	Import-Module (Join-Path $ConsoleBin 'ConfigurationManager.psd1') -ErrorAction Stop
 
-	set-location $Sitecode -ErrorAction Stop
-	
+	# The module normally creates the site drive itself. If it didn't, connect using the
+	# site server the console last connected to.
+	$SiteDrive = $Sitecode.TrimEnd(':')
+	if (-not (Get-PSDrive -Name $SiteDrive -PSProvider CMSite -ErrorAction SilentlyContinue)) {
+		$SiteServer = (Get-ItemProperty -Path 'HKCU:\Software\Microsoft\ConfigMgr10\AdminUI\MRU\1' -ErrorAction SilentlyContinue).ServerName
+		if (-not $SiteServer) {
+			throw "Site '$SiteDrive' is not available and no recent site server was found for this user."
+		}
+		New-PSDrive -Name $SiteDrive -PSProvider CMSite -Root $SiteServer -ErrorAction Stop | Out-Null
+	}
+
+	set-location "$($SiteDrive):" -ErrorAction Stop
+
     Write-Host "Successfully connected to site $($Sitecode)." -ForegroundColor Green
 }
 catch {
-    Write-Error "Failed to connect to site $($Sitecode). Check if the site code is correct and you have appropriate permissions."
-    exit 1
+    Stop-WithError "Failed to connect to site $($Sitecode). Check that the site code is correct and you have permissions in Configuration Manager.`nDetails: $($_.Exception.Message)"
 }
 
 Write-Host "`nSearching for applications with comments containing: '$SearchString' created before $($CutoffDate.ToString('yyyy-MM-dd'))..." -ForegroundColor Yellow
@@ -60,40 +109,151 @@ if ($MatchingApps) {
         $AppName = $App.LocalizedDisplayName
         $AppID = $App.CI_UniqueID
         Write-Host "`nApplication: $AppName ($AppID)" -ForegroundColor Yellow
+        if ($App.DateCreated) {
+            Write-Host "  Added to Configuration Manager: $(([datetime]$App.DateCreated).ToString('yyyy-MM-dd')) ($([int]((Get-Date) - [datetime]$App.DateCreated).TotalDays) days ago)"
+        }
 
-        # Loop until valid input (y or n) is received
-        do {
-            $Prompt = Read-Host "Do you want to DELETE this application? (y/n)"
-            $Confirmation = $Prompt.Trim().ToLower()
-        } while ($Confirmation -ne 'y' -and $Confirmation -ne 'n')
-
-        if ($Confirmation -eq 'y') {
-            Write-Host "Attempting to delete '$AppName'..." -ForegroundColor Red
-            try {
-                # Use -Force to suppress the confirmation prompt from Remove-CMApplication
-                Remove-CMApplication -InputObject $App -Force -ErrorAction Stop
-                $ActionSummary += [PSCustomObject]@{
-                    'ApplicationName' = $AppName;
-                    'Action' = "DELETED";
-                    'Status' = "Success"
-                }
-                Write-Host "Successfully DELETED '$AppName'." -ForegroundColor Green
-            }
-            catch {
-                $ActionSummary += [PSCustomObject]@{
-                    'ApplicationName' = $AppName;
-                    'Action' = "DELETION FAILED";
-                    'Status' = $_.Exception.Message
-                }
-                Write-Error "Failed to delete '$AppName'. Error: $($_.Exception.Message)"
+        # Show active deployments and task sequence use up front, since an application can't be deleted while it has either
+        $Deployments = @()
+        try {
+            $Deployments = @(Get-CMApplicationDeployment -Name $AppName -ErrorAction Stop)
+        } catch {
+            Write-Host "  Could not check deployments: $($_.Exception.Message)" -ForegroundColor DarkYellow
+        }
+        if ($Deployments.Count -gt 0) {
+            Write-Host "  Active deployments: $($Deployments.Count)" -ForegroundColor Magenta
+            foreach ($Deployment in $Deployments) {
+                Write-Host "    - $($Deployment.CollectionName)" -ForegroundColor Magenta
             }
         } else {
+            Write-Host "  Active deployments: none"
+        }
+
+        $TSUsage = @()
+        try {
+            $TSUsage = Get-TSUsage -AppModelName $App.ModelName
+        } catch {
+            Write-Host "  Could not check task sequences: $($_.Exception.Message)" -ForegroundColor DarkYellow
+        }
+        if ($TSUsage.Count -gt 0) {
+            Write-Host "  Used in task sequences: $($TSUsage.Count) step(s)" -ForegroundColor Magenta
+            Write-TSUsage $TSUsage
+        } else {
+            Write-Host "  Used in task sequences: none"
+        }
+
+        # Loop until valid input (y, f or n) is received
+        do {
+            $Prompt = Read-Host "Do you want to DELETE this application? (y = delete, f = force: remove its deployments and task sequence steps first, then delete, n = skip)"
+            $Confirmation = "$Prompt".Trim().ToLower()
+        } while ($Confirmation -notin 'y', 'f', 'n')
+
+        if ($Confirmation -eq 'n') {
             $ActionSummary += [PSCustomObject]@{
                 'ApplicationName' = $AppName;
                 'Action' = "SKIPPED";
                 'Status' = "User chose 'n'"
             }
             Write-Host "Skipped deletion of '$AppName'." -ForegroundColor Cyan
+            continue
+        }
+
+        # Work out anything that would stop the delete
+        $Blocker = $null
+        $ManualUsage = @($TSUsage | Where-Object { $_.Action -eq 'Manual' })
+        $AutoUsage = @($TSUsage | Where-Object { $_.Action -ne 'Manual' })
+
+        if ($Confirmation -eq 'y' -and ($Deployments.Count -gt 0 -or $TSUsage.Count -gt 0)) {
+            # 'y' never changes deployments or task sequences; that's what 'f' is for
+            $InTheWay = @()
+            if ($Deployments.Count -gt 0) { $InTheWay += "$($Deployments.Count) active deployment(s)" }
+            if ($TSUsage.Count -gt 0) { $InTheWay += "$($TSUsage.Count) task sequence step(s)" }
+            $Blocker = "Has " + ($InTheWay -join ' and ') + "; run again and choose 'f' to remove them."
+        } elseif ($ManualUsage.Count -gt 0) {
+            # Don't remove anything if the delete would still fail afterwards
+            $Blocker = "Used in task sequence step(s) this script can't change; fix these in the console first: " + (($ManualUsage | ForEach-Object { "$($_.TaskSequenceName) / $($_.StepName)" }) -join '; ')
+        } elseif ($AutoUsage.Count -gt 0) {
+            Write-Host "`n  'f' will change these task sequences:" -ForegroundColor Yellow
+            Write-TSUsage $AutoUsage
+            do {
+                $TSPrompt = Read-Host "  Change these task sequences? (y/n)"
+                $TSConfirmation = "$TSPrompt".Trim().ToLower()
+            } while ($TSConfirmation -notin 'y', 'n')
+            if ($TSConfirmation -eq 'n') {
+                $Blocker = "User chose not to change the task sequences."
+            }
+        }
+
+        if ($Blocker) {
+            $ActionSummary += [PSCustomObject]@{
+                'ApplicationName' = $AppName;
+                'Action' = "NOT DELETED";
+                'Status' = $Blocker
+            }
+            Write-Host "Not deleted: $Blocker" -ForegroundColor Yellow
+            continue
+        }
+
+        $RemovedDeployments = 0
+        $ChangedSteps = 0
+        try {
+            if ($Confirmation -eq 'f' -and $Deployments.Count -gt 0) {
+                Write-Host "Removing $($Deployments.Count) deployment(s) from '$AppName'..." -ForegroundColor Red
+                foreach ($Deployment in $Deployments) {
+                    Write-Host "  - Removing deployment to '$($Deployment.CollectionName)'"
+                    Remove-CMApplicationDeployment -Name $AppName -CollectionName $Deployment.CollectionName -Force -ErrorAction Stop
+                    $RemovedDeployments++
+                }
+
+                # Make sure they are really gone (the site can take a moment to catch up)
+                $Left = Wait-UntilGone -Lookup { Get-CMApplicationDeployment -Name $AppName -ErrorAction SilentlyContinue }
+                if ($Left.Count -gt 0) {
+                    throw "$($Left.Count) deployment(s) are still present after removal: " + (($Left | ForEach-Object { $_.CollectionName }) -join ', ')
+                }
+            }
+
+            if ($Confirmation -eq 'f' -and $AutoUsage.Count -gt 0) {
+                Write-Host "Removing '$AppName' from task sequences..." -ForegroundColor Red
+                $ChangedSteps = Remove-TSUsage -Usage $AutoUsage -AppModelName $App.ModelName -ItemName $AppName
+            }
+
+            Write-Host "Attempting to delete '$AppName'..." -ForegroundColor Red
+            try {
+                # Use -Force to suppress the confirmation prompt from Remove-CMApplication.
+                # Pass a freshly read copy: the one read at startup still carries the old deployment
+                # and task sequence counts, and Remove-CMApplication refuses based on those.
+                Remove-CMApplication -InputObject (Get-YoinkCurrentApp $App) -Force -ErrorAction Stop
+            } catch {
+                # Right after removing deployments or task sequence steps, the site may still count them. Try once more.
+                if ($RemovedDeployments -eq 0 -and $ChangedSteps -eq 0) { throw }
+                Write-Host "  Delete was refused; waiting 15 seconds for the site to catch up, then trying again..." -ForegroundColor DarkYellow
+                Start-Sleep -Seconds 15
+                Remove-CMApplication -InputObject (Get-YoinkCurrentApp $App) -Force -ErrorAction Stop
+            }
+
+            if ($RemovedDeployments -gt 0 -or $ChangedSteps -gt 0) {
+                $Action = "FORCE DELETED ($RemovedDeployments deployment(s), $ChangedSteps task sequence step(s) removed)"
+            } else {
+                $Action = "DELETED"
+            }
+            $ActionSummary += [PSCustomObject]@{
+                'ApplicationName' = $AppName;
+                'Action' = $Action;
+                'Status' = "Success"
+            }
+            Write-Host "Successfully DELETED '$AppName'." -ForegroundColor Green
+        }
+        catch {
+            $Status = $_.Exception.Message
+            if ($RemovedDeployments -gt 0 -or $ChangedSteps -gt 0) {
+                $Status = "$RemovedDeployments deployment(s) and $ChangedSteps task sequence step(s) were removed before the failure. ($Status)"
+            }
+            $ActionSummary += [PSCustomObject]@{
+                'ApplicationName' = $AppName;
+                'Action' = "DELETION FAILED";
+                'Status' = $Status
+            }
+            Write-Host "Failed to delete '$AppName'. $Status" -ForegroundColor Red
         }
     }
     
@@ -101,8 +261,11 @@ if ($MatchingApps) {
     # Display the summary of actions
     $ActionSummary | Format-Table -AutoSize
 
+    # List any task sequences that 'f' changed
+    Write-TSChangeReport -ItemType 'applications'
+
 } else {
     Write-Host "`nNo applications found with the administrative comment containing '$SearchString' and created before $($CutoffDate.ToString('yyyy-MM-dd'))." -ForegroundColor Yellow
 }
 write-host "Press Enter to continue..."
-read-host
+read-host

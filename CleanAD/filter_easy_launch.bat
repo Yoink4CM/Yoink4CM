@@ -1,6 +1,5 @@
 @echo off
 
-cd %~dp0
+cd /d "%~dp0"
 
-powershell.exe -executionpolicy bypass -file "filter_old_pcs.ps1"
-
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "filter_old_pcs.ps1"

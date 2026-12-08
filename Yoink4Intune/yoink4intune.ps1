@@ -37,48 +37,38 @@ if (-not (Test-Path -Path $packagedFolder)) {
 
 # Check and create "Prep Tool" subfolder
 $ToolFolder = Join-Path -Path $scriptDirectory -ChildPath "Prep Tool"
+$ToolExe = Join-Path -Path $ToolFolder -ChildPath "IntuneWinAppUtil.exe"
 if (-not (Test-Path -Path $ToolFolder)) {
 	Write-Host ""
     Write-Host "Creating 'Prep Tool' folder at: $ToolFolder"
     New-Item -Path $ToolFolder -ItemType Directory | Out-Null
-	Write-Host "Please download the Microsoft Win32 Content Prep Tool from: https://github.com/Microsoft/Microsoft-Win32-Content-Prep-Tool"
-	Write-Host "Please copy the extracted contents to .\Prep Tool" 
+}
+
+# Nothing can be packaged without the Prep Tool, so stop here until it's in place
+if (-not (Test-Path -Path $ToolExe)) {
+	Write-Host "You must download the Microsoft Win32 Content Prep Tool from: $url"
+	Write-Host "Please copy the extracted contents (including IntuneWinAppUtil.exe) to: $ToolFolder"
 	$response = Read-Host "Open the web page for the Microsoft Win32 Content Prep Tool? (y/n)"
 
 	# Check the user's response (case-insensitive)
 	if ($response -match "^y(es)?$") {
-		# If the user says "yes" or "y", open the URL
 		Write-Host "Opening $url"
 		Start-Process $url
 	}
-} else {
-    
-	if ((Test-Path -Path $ToolFolder) -and (Get-ChildItem -Path $ToolFolder -ErrorAction SilentlyContinue | Measure-Object).Count -eq 0) {
-		# The folder is empty, proceed to ask the user
-		Write-Host "You must download the Microsoft Win32 Content Prep Tool from: https://github.com/Microsoft/Microsoft-Win32-Content-Prep-Tool"
-		Write-Host "Please copy the extracted contents to .\Prep Tool" 
-		$response = Read-Host "Open the web page for the Microsoft Win32 Content Prep Tool? (y/n)"
-    
-		# Check the user's response (case-insensitive)
-		if ($response -match "^y(es)?$") {
-			Write-Host "Opening $url"
-			Start-Process $url
-		}
-		exit 
-	}
+	exit
 }
 
 ## Download Monthly Updates
 
 
-. .\monthly.ps1
+. (Join-Path -Path $scriptDirectory -ChildPath "monthly.ps1")
 
 
 ## Download Quarterly Updates
 
 if ($Month -eq '01' -or $Month -eq '04' -or $Month -eq '07' -or $Month -eq '10') {
 
-    . .\quarterly.ps1
+    . (Join-Path -Path $scriptDirectory -ChildPath "quarterly.ps1")
 
 }
 
@@ -103,9 +93,14 @@ foreach ($file in $files) {
     Copy-Item -Path $file.FullName -Destination $Newfolder
 	
 	
-	Select-String -Path $file.FullName -Pattern $Pattern | ForEach {
+	# Reset for each file, so a file without a Silent: line doesn't get the previous file's arguments
+	$SilentArgument = ""
+	Select-String -Path $file.FullName -Pattern $Pattern | Select-Object -First 1 | ForEach {
     		$VarIndex = $_.Line.IndexOf($Pattern)
     		$SilentArgument = ($_.Line.Substring($VarIndex,($_.Line.Length - $VarIndex)) -replace "^$Pattern").Trim()
+	}
+	if (-not $SilentArgument) {
+		Write-Host "  No Silent: line found in $($file.Name); the install command will have no switches." -ForegroundColor Yellow
 	}
 	$silentArgumentFilePath = Join-Path -Path $packagedFolder -ChildPath "$Filename2.txt"
     Write-Host "  Creating silent argument file: $silentArgumentFilePath"
@@ -120,13 +115,14 @@ foreach ($file in $files) {
     if (Test-Path -Path $exePath) {
         Write-Host "Found corresponding .exe file: $exePath"
         Copy-Item -Path $exePath -Destination $Newfolder
-		& "..\Prep Tool\IntuneWinAppUtil.exe" -c "$Newfolder" -s "$exepath" -o "$packagedFolder" -q
+		# The setup file must be the copy inside the source folder (-c)
+		& $ToolExe -c "$Newfolder" -s (Join-Path -Path $Newfolder -ChildPath "$Filename2.exe") -o "$packagedFolder" -q
     } 
     # If the .exe file is not found, check for the .msi file
     elseif (Test-Path -Path $msiPath) {
         Write-Host "Found corresponding .msi file: $msiPath"
         Copy-Item -Path $msiPath -Destination $Newfolder
-		& "..\Prep Tool\IntuneWinAppUtil.exe" -c "$Newfolder" -s "$msipath" -o "$packagedFolder" -q
+		& $ToolExe -c "$Newfolder" -s (Join-Path -Path $Newfolder -ChildPath "$Filename2.msi") -o "$packagedFolder" -q
     } 
     # If neither file is found
     else {

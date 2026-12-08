@@ -23,17 +23,17 @@ The full path to the text file containing the list of computer hostnames.
 Each hostname should be on a new line.
 
 PARAMETER CollectionName
-The name of the Configuration Manager device collection to which devices will be added. This collection must already exist.
+The name of the Configuration Manager device collection to which devices will be added. If it does not exist, it is created, limited to "All Systems".
 
 PARAMETER SiteCode
-Your Configuration Manager site code (e.g., "P01", "MEM").
+Your Configuration Manager site code (e.g., "P01", "MEM"). Required.
 
 NOTES
 
-- Ensure the target Device Collection ***already exists*** within Configuration Manager
+- If the target Device Collection does not exist, it is created and limited to the "All Systems" collection
 
 - Ensure your Powershell settings allow for executing unsigned scripts, or have your company sign this script if required
 - Copy the hostnames from your report (Excel, PDF, etc) into a notepad file, with 1 hostname per line
 - Ensure the Configuration Manager console is installed on the machine where this script is executed, as it provides the necessary PowerShell module.
 - The user running the script must have sufficient permissions in ConfigMgr to add devices to the specified collection.
-- The script will attempt to find the device in ConfigMgr. If a hostname is not found, it will be skipped and logged.
+- The script will attempt to find the device in ConfigMgr. If a hostname is not found, or more than one device has that name, it is skipped and listed in audit2cm_skipped_<date>.txt next to the hostname file.
